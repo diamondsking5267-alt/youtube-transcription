@@ -1,0 +1,527 @@
+{
+  "name": "Content Factory - Telegram Routing",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "telegram-callback",
+        "responseMode": "onReceived",
+        "responseData": "allEntries"
+      },
+      "id": "webhook-callback",
+      "name": "Telegram Callback Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Telegram callback query\nconst callbackData = $input.first().json.callback_query || $input.first().json;\nconst data = callbackData.data || '';\nconst chatId = callbackData.message?.chat?.id || $env.TELEGRAM_REVIEW_CHAT_ID;\nconst messageId = callbackData.message?.message_id;\n\n// Parse callback data: action_contentId\nconst [action, contentId] = data.split('_');\n\nreturn [{\n  json: {\n    action: action,\n    content_id: contentId,\n    chat_id: chatId,\n    message_id: messageId,\n    callback_id: callbackData.id\n  }\n}];"
+      },
+      "id": "parse-callback",
+      "name": "Parse Callback Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [200, 0]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "approve",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "approve",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": "Approved"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "reject",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "reject",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": "Rejected"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "edit",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "edit",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": "Edit"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "switch-action",
+      "name": "Route by Action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [400, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, title, content, category, topics FROM processed_content WHERE id = $1",
+        "additionalFields": {
+          "parameters": ["={{ $json.content_id }}"]
+        }
+      },
+      "id": "get-content-approve",
+      "name": "Get Content (Approve)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [600, -200],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE processed_content SET status = 'published', reviewed_at = NOW() WHERE id = $1 RETURNING id, title",
+        "additionalFields": {
+          "parameters": ["={{ $json.content_id }}"]
+        }
+      },
+      "id": "update-status-published",
+      "name": "Update Status to Published",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [800, -200],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: '✅ *CONTENT PUBLISHED*\\n\\n*Title:* ' + $('Get Content (Approve)').first().json.title + '\\n\\n*Category:* ' + $('Get Content (Approve)').first().json.category + '\\n*Published at:* ' + new Date().toISOString(), parse_mode: 'Markdown' }) }}",
+        "options": {}
+      },
+      "id": "publish-to-channel",
+      "name": "Publish to Channel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1000, -200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/copyMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, from_chat_id: $('Parse Callback Data').first().json.chat_id, message_id: $('Parse Callback Data').first().json.message_id }) }}",
+        "options": {}
+      },
+      "id": "copy-to-channel",
+      "name": "Copy Post to Channel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, -200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/answerCallbackQuery",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ callback_query_id: $('Parse Callback Data').first().json.callback_id, text: 'Content published successfully', show_alert: false }) }}",
+        "options": {}
+      },
+      "id": "answer-callback-approve",
+      "name": "Answer Callback (Approve)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, -200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, title, content, category, topics FROM processed_content WHERE id = $1",
+        "additionalFields": {
+          "parameters": ["={{ $json.content_id }}"]
+        }
+      },
+      "id": "get-content-reject",
+      "name": "Get Content (Reject)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [600, 0],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE processed_content SET status = 'revision_needed', reviewed_at = NOW() WHERE id = $1 RETURNING id, title",
+        "additionalFields": {
+          "parameters": ["={{ $json.content_id }}"]
+        }
+      },
+      "id": "update-status-revision",
+      "name": "Update Status to Revision",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [800, 0],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $('Parse Callback Data').first().json.chat_id, text: '❌ *CONTENT REJECTED*\\n\\n*Title:* ' + $('Get Content (Reject)').first().json.title + '\\n\\n*Status:* Sent for revision\\n*Original content:*\\n\\n' + $('Get Content (Reject)').first().json.content.substring(0, 2000), parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[{ text: '🔄 Retry with AI', callback_data: 'retry_' + $('Parse Callback Data').first().json.content_id }]] } }) }}",
+        "options": {}
+      },
+      "id": "send-rejection-message",
+      "name": "Send Rejection Message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1000, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/answerCallbackQuery",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ callback_query_id: $('Parse Callback Data').first().json.callback_id, text: 'Content sent for revision', show_alert: false }) }}",
+        "options": {}
+      },
+      "id": "answer-callback-reject",
+      "name": "Answer Callback (Reject)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1200, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, title, content, category, topics FROM processed_content WHERE id = $1",
+        "additionalFields": {
+          "parameters": ["={{ $json.content_id }}"]
+        }
+      },
+      "id": "get-content-edit",
+      "name": "Get Content (Edit)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [600, 200],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'You are editing a technical post based on reviewer feedback.\\n\\nORIGINAL CONTENT:\\n' + $('Get Content (Edit)').first().json.content + '\\n\\nIMPROVEMENT INSTRUCTIONS:\\n1. Make it more concise\\n2. Add practical examples\\n3. Remove any marketing fluff\\n4. Ensure technical accuracy\\n5. Keep the same category: ' + $('Get Content (Edit)').first().json.category + '\\n\\nReturn ONLY the improved post text in Markdown format.' }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 4096 } }) }}",
+        "options": {
+          "timeout": 120000,
+          "retry": {
+            "enabled": true,
+            "maxRetries": 3,
+            "retryInterval": 3000
+          }
+        }
+      },
+      "id": "regenerate-content",
+      "name": "Regenerate with AI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [800, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract regenerated content\nconst response = $input.first().json;\nlet regeneratedContent = '';\n\ntry {\n  regeneratedContent = response.candidates[0].content.parts[0].text;\n} catch (e) {\n  regeneratedContent = 'Error regenerating content. Please try again.';\n}\n\nreturn [{\n  json: {\n    content_id: $('Parse Callback Data').first().json.content_id,\n    content: regeneratedContent,\n    chat_id: $('Parse Callback Data').first().json.chat_id\n  }\n}];"
+      },
+      "id": "extract-regenerated",
+      "name": "Extract Regenerated",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1000, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE processed_content SET content = $1, status = 'pending_review', updated_at = NOW() WHERE id = $2 RETURNING id, title",
+        "additionalFields": {
+          "parameters": [
+            "={{ $json.content }}",
+            "={{ $json.content_id }}"
+          ]
+        }
+      },
+      "id": "update-content-regenerated",
+      "name": "Update Regenerated Content",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1200, 200],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $('Extract Regenerated').first().json.chat_id, text: '🔄 *CONTENT REGENERATED*\\n\\n*Title:* ' + $('Update Regenerated Content').first().json.title + '\\n\\n*New Preview:*\\n' + $('Extract Regenerated').first().json.content.substring(0, 500) + '...\\n\\n*Content ID:* ' + $('Extract Regenerated').first().json.content_id, parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[{ text: '✅ Approve', callback_data: 'approve_' + $('Extract Regenerated').first().json.content_id }, { text: '❌ Reject', callback_data: 'reject_' + $('Extract Regenerated').first().json.content_id }]] } }) }}",
+        "options": {}
+      },
+      "id": "send-regenerated-for-review",
+      "name": "Send Regenerated for Review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/answerCallbackQuery",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ callback_query_id: $('Parse Callback Data').first().json.callback_id, text: 'Content regenerated and sent for review', show_alert: false }) }}",
+        "options": {}
+      },
+      "id": "answer-callback-edit",
+      "name": "Answer Callback (Edit)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1600, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log callback processing\nconst callbackData = $('Parse Callback Data').first().json;\n\nreturn [{\n  json: {\n    workflow_id: 'content-factory-routing',\n    node_name: 'callback-processed',\n    status: 'success',\n    input_data: { action: callbackData.action, content_id: callbackData.content_id },\n    output_data: { processed: true },\n    created_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "log-callback",
+      "name": "Log Callback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO workflow_logs (workflow_id, node_name, status, input_data, output_data, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        "additionalFields": {
+          "parameters": [
+            "={{ $json.workflow_id }}",
+            "={{ $json.node_name }}",
+            "={{ $json.status }}",
+            "={{ JSON.stringify($json.input_data) }}",
+            "={{ JSON.stringify($json.output_data) }}",
+            "={{ $json.created_at }}"
+          ]
+        }
+      },
+      "id": "store-log",
+      "name": "Store Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2000, 0],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Callback Webhook": {
+      "main": [
+        [{ "node": "Parse Callback Data", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Callback Data": {
+      "main": [
+        [{ "node": "Route by Action", "type": "main", "index": 0 }]
+      ]
+    },
+    "Route by Action": {
+      "main": [
+        [{ "node": "Get Content (Approve)", "type": "main", "index": 0 }],
+        [{ "node": "Get Content (Reject)", "type": "main", "index": 0 }],
+        [{ "node": "Get Content (Edit)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Get Content (Approve)": {
+      "main": [
+        [{ "node": "Update Status to Published", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Status to Published": {
+      "main": [
+        [{ "node": "Publish to Channel", "type": "main", "index": 0 }]
+      ]
+    },
+    "Publish to Channel": {
+      "main": [
+        [{ "node": "Copy Post to Channel", "type": "main", "index": 0 }]
+      ]
+    },
+    "Copy Post to Channel": {
+      "main": [
+        [{ "node": "Answer Callback (Approve)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Answer Callback (Approve)": {
+      "main": [
+        [{ "node": "Log Callback", "type": "main", "index": 0 }]
+      ]
+    },
+    "Get Content (Reject)": {
+      "main": [
+        [{ "node": "Update Status to Revision", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Status to Revision": {
+      "main": [
+        [{ "node": "Send Rejection Message", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Rejection Message": {
+      "main": [
+        [{ "node": "Answer Callback (Reject)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Answer Callback (Reject)": {
+      "main": [
+        [{ "node": "Log Callback", "type": "main", "index": 0 }]
+      ]
+    },
+    "Get Content (Edit)": {
+      "main": [
+        [{ "node": "Regenerate with AI", "type": "main", "index": 0 }]
+      ]
+    },
+    "Regenerate with AI": {
+      "main": [
+        [{ "node": "Extract Regenerated", "type": "main", "index": 0 }]
+      ]
+    },
+    "Extract Regenerated": {
+      "main": [
+        [{ "node": "Update Regenerated Content", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Regenerated Content": {
+      "main": [
+        [{ "node": "Send Regenerated for Review", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Regenerated for Review": {
+      "main": [
+        [{ "node": "Answer Callback (Edit)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Answer Callback (Edit)": {
+      "main": [
+        [{ "node": "Log Callback", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Callback": {
+      "main": [
+        [{ "node": "Store Log", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "versionId": "1",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "id": "content-factory-routing"
+}

@@ -1,0 +1,524 @@
+{
+  "name": "Content Factory - Main Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Daily Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "content-factory",
+        "responseMode": "onReceived",
+        "responseData": "allEntries"
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 200]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": "Topics",
+        "range": "A:Z",
+        "options": {
+          "valueRenderMode": "FORMATTED_VALUE"
+        }
+      },
+      "id": "read-topics",
+      "name": "Read Topics from Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.4,
+      "position": [400, 0],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Clean transcript text\nconst text = $input.first().json.text || $input.first().json.raw_text || '';\n\n// Remove HTML tags\nlet cleaned = text.replace(/<[^>]+>/g, '');\n\n// Remove greetings/farewells\nconst greetings = [\n  /приветствую.*?мир/gi,\n  /добро пожаловать/gi,\n  /с вами был.*?канал/gi,\n  /подписывайтесь.*?лайк/gi,\n  /ссылка будет в описании/gi,\n  /ставьте лайк/gi,\n  /комментарий.*?подписка/gi\n];\ngreetings.forEach(p => cleaned = cleaned.replace(p, ''));\n\n// Remove ad integrations\nconst ads = [\n  /оплатить.*?подписку/gi,\n  /иностранны.*?карта/gi,\n  /зарубот/gi,\n  /ссылка.*?описании.*?телеграм/gi,\n  /telegram.*?канал.*?ссылка/gi\n];\nads.forEach(p => cleaned = cleaned.replace(p, ''));\n\n// Remove filler words\nconst fillers = [/\bну\b/g, /\bкороче\b/g, /\bвот\b/g, /\bээ\b/g, /\bмм\b/g, /\bто есть\b/g, /\bполучается\b/g];\nfillers.forEach(p => cleaned = cleaned.replace(p, ''));\n\n// Remove repeated words\ncleaned = cleaned.replace(/(\\b\\w+\\b)\\s+\\1+/g, '$1');\n\n// Clean whitespace\ncleaned = cleaned.replace(/\\s+/g, ' ').trim();\n\n// Calculate metrics\nconst originalLength = text.length;\nconst cleanedLength = cleaned.length;\nconst reductionPercent = Math.round((1 - cleanedLength / originalLength) * 100);\n\nreturn [{\n  json: {\n    clean_text: cleaned,\n    original_length: originalLength,\n    cleaned_length: cleanedLength,\n    reduction_percent: reductionPercent,\n    source_file: $input.first().json.file_name || 'manual_input'\n  }\n}];"
+      },
+      "id": "clean-text",
+      "name": "Clean Transcript",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [600, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'You are a technical content classifier. Analyze the input and return ONLY valid JSON with no markdown formatting.\\n\\nClassification schema:\\n{\\n  \"category\": \"technical|workflow|reference|prompt\",\\n  \"topics\": [\"topic1\", \"topic2\"],\\n  \"quality_score\": 0.0-1.0,\\n  \"action_required\": \"process|review|archive\",\\n  \"summary\": \"brief summary in 2-3 sentences\"\\n}\\n\\nContent to classify:\\n' + $json.clean_text }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 1024 } }) }}",
+        "options": {
+          "timeout": 60000,
+          "retry": {
+            "enabled": true,
+            "maxRetries": 3,
+            "retryInterval": 2000
+          }
+        }
+      },
+      "id": "classify-content",
+      "name": "Classify with Gemini",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [800, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Gemini response\nconst response = $input.first().json;\nlet classification = {};\n\ntry {\n  const text = response.candidates[0].content.parts[0].text;\n  // Remove any markdown formatting\n  const jsonStr = text.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  classification = JSON.parse(jsonStr);\n} catch (e) {\n  classification = {\n    category: 'technical',\n    topics: ['general'],\n    quality_score: 0.5,\n    action_required: 'review',\n    summary: 'Classification failed, manual review required'\n  };\n}\n\nreturn [{\n  json: {\n    ...classification,\n    clean_text: $input.first().json.clean_text,\n    original_length: $input.first().json.original_length,\n    source_file: $input.first().json.source_file\n  }\n}];"
+      },
+      "id": "parse-classification",
+      "name": "Parse Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1000, 0]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "technical",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "technical",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": "Technical"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "workflow",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "workflow",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": "Workflow"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "reference",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "reference",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": "Reference"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "prompt",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "prompt",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": "Prompt"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "switch-routing",
+      "name": "Route by Category",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1200, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'You are a technical writer creating training materials for IT professionals.\\n\\nCONTEXT: 3-day AI course for colleagues. Focus on practical engineering, not marketing.\\n\\nCONTENT TYPE: ' + $json.category + '\\nTOPICS: ' + JSON.stringify($json.topics) + '\\n\\nRAW CONTENT:\\n' + $json.clean_text + '\\n\\nACTION: Create a concise training post that:\\n1. Explains the technical concept clearly\\n2. Includes actual commands/configs/code\\n3. Provides practical implementation steps\\n4. Avoids marketing fluff and \"infobusiness\" language\\n\\nFORMAT: Return ONLY the post text in Markdown format. No JSON wrapper.\\n\\nThe post should be suitable for Telegram channel publication.' }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 4096 } }) }}",
+        "options": {
+          "timeout": 120000,
+          "retry": {
+            "enabled": true,
+            "maxRetries": 3,
+            "retryInterval": 3000
+          }
+        }
+      },
+      "id": "generate-technical",
+      "name": "Generate Technical Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, -200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'You are a workflow documentation specialist.\\n\\nCONTEXT: Creating n8n/make workflow documentation for IT team.\\n\\nCONTENT TYPE: workflow\\nTOPICS: ' + JSON.stringify($json.topics) + '\\n\\nRAW CONTENT:\\n' + $json.clean_text + '\\n\\nACTION: Create a workflow documentation post that:\\n1. Describes the workflow architecture\\n2. Lists required nodes/components\\n3. Shows configuration examples\\n4. Includes error handling patterns\\n\\nFORMAT: Return ONLY the post text in Markdown format with code blocks.\\n\\nThe post should be suitable for Telegram channel publication.' }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 4096 } }) }}",
+        "options": {
+          "timeout": 120000,
+          "retry": {
+            "enabled": true,
+            "maxRetries": 3,
+            "retryInterval": 3000
+          }
+        }
+      },
+      "id": "generate-workflow",
+      "name": "Generate Workflow Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'You are creating reference documentation.\\n\\nCONTEXT: Technical reference materials for IT team.\\n\\nCONTENT TYPE: reference\\nTOPICS: ' + JSON.stringify($json.topics) + '\\n\\nRAW CONTENT:\\n' + $json.clean_text + '\\n\\nACTION: Create a reference post that:\\n1. Provides clear technical reference\\n2. Includes command syntax and options\\n3. Shows common use cases\\n4. Lists related tools and resources\\n\\nFORMAT: Return ONLY the post text in Markdown format.\\n\\nThe post should be suitable for Telegram channel publication.' }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 4096 } }) }}",
+        "options": {
+          "timeout": 120000,
+          "retry": {
+            "enabled": true,
+            "maxRetries": 3,
+            "retryInterval": 3000
+          }
+        }
+      },
+      "id": "generate-reference",
+      "name": "Generate Reference Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $env.GEMINI_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'You are extracting and formatting prompts.\\n\\nCONTEXT: Prompt engineering library for IT team.\\n\\nCONTENT TYPE: prompt\\nTOPICS: ' + JSON.stringify($json.topics) + '\\n\\nRAW CONTENT:\\n' + $json.clean_text + '\\n\\nACTION: Extract and format prompts that:\\n1. Follow C.A.R.E. format (Context, Action, Result, Example)\\n2. Include clear instructions\\n3. Specify output format\\n4. Provide examples\\n\\nFORMAT: Return ONLY the post text in Markdown format with prompt blocks.\\n\\nThe post should be suitable for Telegram channel publication.' }] }], generationConfig: { temperature: 0.7, maxOutputTokens: 4096 } }) }}",
+        "options": {
+          "timeout": 120000,
+          "retry": {
+            "enabled": true,
+            "maxRetries": 3,
+            "retryInterval": 3000
+          }
+        }
+      },
+      "id": "generate-prompt",
+      "name": "Generate Prompt Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract generated content from response\nconst response = $input.first().json;\nlet generatedContent = '';\n\ntry {\n  generatedContent = response.candidates[0].content.parts[0].text;\n} catch (e) {\n  generatedContent = 'Error generating content. Please retry.';\n}\n\n// Get original data from previous nodes\nconst sourceData = $('Parse Classification').first().json;\n\nreturn [{\n  json: {\n    title: sourceData.summary || 'Generated Content',\n    content: generatedContent,\n    category: sourceData.category,\n    topics: sourceData.topics,\n    quality_score: sourceData.quality_score,\n    source_file: sourceData.source_file,\n    status: 'pending_review',\n    created_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "extract-generated",
+      "name": "Extract Content",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1600, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO processed_content (title, content, content_type, classification, tags, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+        "additionalFields": {
+          "parameters": [
+            "={{ $json.title }}",
+            "={{ $json.content }}",
+            "={{ $json.category }}",
+            "={{ JSON.stringify({ topics: $json.topics, quality_score: $json.quality_score }) }}",
+            "={{ JSON.stringify($json.topics) }}",
+            "={{ $json.status }}",
+            "={{ $json.created_at }}"
+          ]
+        }
+      },
+      "id": "store-postgres",
+      "name": "Store in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1800, 0],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_REVIEW_CHAT_ID, text: '📝 *NEW CONTENT FOR REVIEW*\\n\\n*Title:* ' + $json.title + '\\n\\n*Category:* ' + $json.category + '\\n*Quality:* ' + $json.quality_score + '\\n*Source:* ' + $json.source_file + '\\n\\n*Preview:*\\n' + $json.content.substring(0, 500) + '...\\n\\n*Content ID:* ' + $json.id, parse_mode: 'Markdown', reply_markup: { inline_keyboard: [[{ text: '✅ Approve', callback_data: 'approve_' + $json.id }, { text: '❌ Reject', callback_data: 'reject_' + $json.id }], [{ text: '✏️ Edit', callback_data: 'edit_' + $json.id }]] } }) }}",
+        "options": {}
+      },
+      "id": "send-review-telegram",
+      "name": "Send to Review (Telegram)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2000, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Log workflow execution\nconst nodeData = $input.all();\n\nreturn [{\n  json: {\n    workflow_id: 'content-factory-main',\n    node_name: 'pipeline-complete',\n    status: 'success',\n    input_data: { source: nodeData[0]?.json?.source_file },\n    output_data: { content_id: nodeData[0]?.json?.id },\n    duration_ms: Date.now() - $('Daily Trigger').first().json.timestamp,\n    created_at: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "log-success",
+      "name": "Log Success",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2200, 0]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO workflow_logs (workflow_id, node_name, status, input_data, output_data, duration_ms, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "additionalFields": {
+          "parameters": [
+            "={{ $json.workflow_id }}",
+            "={{ $json.node_name }}",
+            "={{ $json.status }}",
+            "={{ JSON.stringify($json.input_data) }}",
+            "={{ JSON.stringify($json.output_data) }}",
+            "={{ $json.duration_ms }}",
+            "={{ $json.created_at }}"
+          ]
+        }
+      },
+      "id": "store-log",
+      "name": "Store Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2400, 0],
+      "credentials": {
+        "postgres": {
+          "id": "YOUR_POSTGRES_CREDENTIAL_ID",
+          "name": "PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Trigger": {
+      "main": [
+        [{ "node": "Read Topics from Sheets", "type": "main", "index": 0 }]
+      ]
+    },
+    "Webhook Trigger": {
+      "main": [
+        [{ "node": "Clean Transcript", "type": "main", "index": 0 }]
+      ]
+    },
+    "Read Topics from Sheets": {
+      "main": [
+        [{ "node": "Clean Transcript", "type": "main", "index": 0 }]
+      ]
+    },
+    "Clean Transcript": {
+      "main": [
+        [{ "node": "Classify with Gemini", "type": "main", "index": 0 }]
+      ]
+    },
+    "Classify with Gemini": {
+      "main": [
+        [{ "node": "Parse Classification", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Classification": {
+      "main": [
+        [{ "node": "Route by Category", "type": "main", "index": 0 }]
+      ]
+    },
+    "Route by Category": {
+      "main": [
+        [{ "node": "Generate Technical Post", "type": "main", "index": 0 }],
+        [{ "node": "Generate Workflow Post", "type": "main", "index": 0 }],
+        [{ "node": "Generate Reference Post", "type": "main", "index": 0 }],
+        [{ "node": "Generate Prompt Post", "type": "main", "index": 0 }],
+        [{ "node": "Extract Content", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Technical Post": {
+      "main": [
+        [{ "node": "Extract Content", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Workflow Post": {
+      "main": [
+        [{ "node": "Extract Content", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Reference Post": {
+      "main": [
+        [{ "node": "Extract Content", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Prompt Post": {
+      "main": [
+        [{ "node": "Extract Content", "type": "main", "index": 0 }]
+      ]
+    },
+    "Extract Content": {
+      "main": [
+        [{ "node": "Store in PostgreSQL", "type": "main", "index": 0 }]
+      ]
+    },
+    "Store in PostgreSQL": {
+      "main": [
+        [{ "node": "Send to Review (Telegram)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send to Review (Telegram)": {
+      "main": [
+        [{ "node": "Log Success", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Success": {
+      "main": [
+        [{ "node": "Store Log", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "versionId": "1",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "id": "content-factory-main"
+}
