@@ -27,3 +27,8 @@ Thumbs.db
 *.wav
 *.mp3
 *.m4a
+
+# Ignore all text transcripts
+*.txt
+!requirements.txt
+!*requirements.txt
